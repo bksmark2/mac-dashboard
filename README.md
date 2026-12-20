@@ -20,7 +20,13 @@ I kept downloading local AI models, then forgetting where they’d landed or whi
 - **Performance and Processes:** See CPU activity by core, memory, disk, network, and GPU readings, or inspect a running process.
 - **Cleanup and Speed Test:** Review cleanup suggestions and run an internet speed test on demand.
 
-The interface uses SwiftUI and AppKit. A local Rust engine handles system metrics and filesystem work.
+## Why Rust and native Swift
+
+- **Rust engine:** I wanted the app to stay light, so a separate local engine handles disk scans, filesystem change tracking, and system metrics. Storage reuses saved measurements and refreshes changed folders instead of rescanning the whole drive for each update.
+- **Native macOS interface:** The UI is written in Swift with SwiftUI, AppKit, and Swift Charts. It uses native controls and reusable table cells instead of embedding a browser for the interface.
+- **Cloudflare speed test:** The app measures download and upload against Cloudflare’s speed-test endpoints only when you start a test. No Cloudflare account or API key is needed. Speeds reflect the route to that service and can differ from other tests.
+
+The Mac Dashboard source is public in this repository. Cloudflare’s service is external and is not bundled with the app.
 
 <details>
 <summary>See the Performance view</summary>
