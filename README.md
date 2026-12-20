@@ -26,7 +26,7 @@ I kept downloading local AI models, then forgetting where they’d landed or whi
 - **Native macOS interface:** The UI is written in Swift with SwiftUI, AppKit, and Swift Charts. It uses native controls and reusable table cells instead of embedding a browser for the interface.
 - **Cloudflare speed test:** The app measures download and upload against Cloudflare’s speed-test endpoints only when you start a test. No Cloudflare account or API key is needed. Speeds reflect the route to that service and can differ from other tests.
 
-The Mac Dashboard source is public in this repository. Cloudflare’s service is external and is not bundled with the app.
+Mac Dashboard is open source under the [MIT License](LICENSE). Cloudflare’s service is external and is not bundled with the app.
 
 <details>
 <summary>See the Performance view</summary>
