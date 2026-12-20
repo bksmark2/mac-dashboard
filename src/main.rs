@@ -40,7 +40,6 @@ fn scanning(root:&Path,target:&Path, preview:bool) -> ResultJson {
 struct App {
     root: PathBuf,
     host: String,
-    native: bool,
     jobs: Arc<Mutex<HashMap<PathBuf, Scan>>>,
     worker: Arc<Semaphore>,
     changes: Arc<changes::Journal>,
@@ -231,7 +230,6 @@ async fn delete_permanently(State(app): State<App>, headers: HeaderMap, Json(bod
 }
 
 async fn handle_removal(app:App, headers:HeaderMap, body:TrashRequest, permanent:bool) -> ResultJson {
-    if permanent && !app.native { return error(StatusCode::FORBIDDEN, "Permanent deletion is available only in the native dashboard."); }
     let expected_origin = format!("http://{}",app.host);
     if headers.get("origin").and_then(|v|v.to_str().ok()) != Some(expected_origin.as_str()) {
         return error(StatusCode::FORBIDDEN, "Only the local dashboard can request a move to Trash.");
@@ -267,7 +265,15 @@ fn allow(headers: &HeaderMap, host: &str) -> bool {
 
 #[tokio::main]
 async fn main() {
-    let native_token = std::env::var("MACDASH_NATIVE_TOKEN").ok().filter(|s| !s.is_empty());
+    let Ok(native_token) = std::env::var("MACDASH_NATIVE_TOKEN") else {
+        eprintln!("Mac Dashboard engine requires a session token.");
+        std::process::exit(2);
+    };
+    if native_token.is_empty() {
+        eprintln!("Mac Dashboard engine requires a session token.");
+        std::process::exit(2);
+    }
+    let native_token: Arc<str> = native_token.into();
     let mut args = std::env::args().skip(1);
     let mut port=PORT;
     let mut volume=PathBuf::from("/System/Volumes/Data");
@@ -277,20 +283,16 @@ async fn main() {
         _ => panic!("Unknown option: {arg}"),
     }}
     let host=format!("127.0.0.1:{port}");
-    let app=App { root:volume.canonicalize().expect("accessible data volume"), host:host.clone(), native:native_token.is_some(), jobs:Arc::default(), worker:Arc::new(Semaphore::new(3)), changes:Arc::default() };
+    let app=App { root:volume.canonicalize().expect("accessible data volume"), host:host.clone(), jobs:Arc::default(), worker:Arc::new(Semaphore::new(3)), changes:Arc::default() };
     #[cfg(target_os="macos")]
-    if app.native { println!("Storage file watcher: {}", changes::mac::start(&app.root,app.changes.clone())); }
-    if app.native && app.root==Path::new("/System/Volumes/Data") {
+    println!("Storage file watcher: {}", changes::mac::start(&app.root,app.changes.clone()));
+    if app.root==Path::new("/System/Volumes/Data") {
         let warm=app.clone();
         tokio::spawn(async move { let _=storage(State(warm),Query(StorageQuery::default())).await; });
     }
     let routes=Router::new()
-        .route("/",get(|| async { ([("content-type","text/html; charset=utf-8")],include_str!("../index.html")) }))
-        .route("/styles.css",get(|| async { ([("content-type","text/css; charset=utf-8")],include_str!("../styles.css")) }))
-        .route("/app.js",get(|| async { ([("content-type","text/javascript; charset=utf-8")],include_str!("../app.js")) }))
         .route("/api/storage",get(storage))
-        .route("/api/cleanup",get(|State(app): State<App>| async move {
-            if !app.native { return error(StatusCode::FORBIDDEN, "Cleanup is available only in the native dashboard."); }
+        .route("/api/cleanup",get(|| async {
             match tokio::task::spawn_blocking(cleanup::suggestions).await {
                 Ok(data)=>ok(json!(data)),
                 Err(_)=>error(StatusCode::SERVICE_UNAVAILABLE,"Cleanup suggestions are unavailable."),
@@ -298,7 +300,7 @@ async fn main() {
         }))
         .route("/api/cleanup/trash",post(|State(app):State<App>, headers:HeaderMap, Json(body):Json<cleanup::Removal>| async move {
             let origin=format!("http://{}",app.host);
-            if !app.native || headers.get("origin").and_then(|v|v.to_str().ok())!=Some(origin.as_str()) {
+            if headers.get("origin").and_then(|v|v.to_str().ok())!=Some(origin.as_str()) {
                 return error(StatusCode::FORBIDDEN,"Cleanup removal is available only in the native dashboard.");
             }
             match tokio::task::spawn_blocking(move ||cleanup::trash(body)).await {
@@ -316,10 +318,8 @@ async fn main() {
         .layer(axum::middleware::from_fn_with_state(app, move |State(app): State<App>, req: axum::extract::Request, next: axum::middleware::Next| {
             let native_token = native_token.clone();
             async move {
-            if let Some(token) = native_token {
-                if req.headers().get("x-macdash-token").and_then(|v| v.to_str().ok()) != Some(token.as_str()) {
-                    return error(StatusCode::FORBIDDEN, "Only the native dashboard can access this service.").into_response();
-                }
+            if req.headers().get("x-macdash-token").and_then(|v| v.to_str().ok()) != Some(native_token.as_ref()) {
+                return error(StatusCode::FORBIDDEN, "Only the native dashboard can access this service.").into_response();
             }
             if !allow(req.headers(),&app.host) { return error(StatusCode::FORBIDDEN,"This dashboard is available only on this Mac.").into_response(); }
             let mut response: Response=next.run(req).await;
@@ -328,7 +328,7 @@ async fn main() {
             headers.insert("x-content-type-options","nosniff".parse().unwrap());
             headers.insert("referrer-policy","no-referrer".parse().unwrap());
             headers.insert("cross-origin-resource-policy","same-origin".parse().unwrap());
-            headers.insert("content-security-policy","default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
+            headers.insert("content-security-policy","default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'".parse().unwrap());
             response
             }
         }));

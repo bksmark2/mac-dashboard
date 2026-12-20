@@ -21,6 +21,7 @@ for i in {1..15}; do
 done
 [[ "$code" == 403 ]]
 header="X-MacDash-Token: $token"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -H "$header" "$url/")" == 404 ]]
 curl -fsS -H "$header" "$url/api/metrics" | /usr/bin/python3 -c 'import json,sys; assert "memory_total" in json.load(sys.stdin)'
 for i in {1..20}; do
   curl -fsS -H "$header" "$url/api/storage?path=Users/testuser/Documents&preview=1" > "$tmp/storage.json"
