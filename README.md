@@ -3,6 +3,7 @@
 </p>
 <h1 align="center">Mac Dashboard</h1>
 <p align="center">See what’s taking up space and what’s using your Mac.</p>
+<p align="center"><a href="https://github.com/bksmark2/mac-dashboard/releases/latest"><strong>Download for Mac</strong></a></p>
 <p align="center"><code>Apple silicon</code> · <code>macOS 14+</code> · <code>AI-assisted development</code></p>
 
 ## Why I built it
