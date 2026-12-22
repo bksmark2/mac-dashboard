@@ -25,7 +25,8 @@ let parsed=ProcessResources.parse("p42\nf10\ntIPv4\nPTCP\nn127.0.0.1:8080\n")
 precondition(parsed.entries.first?.kind == "TCP")
 precondition(parsed.entries.first?.address == "127.0.0.1:8080")
 let target=EndableProcess.identify(pid)!
-precondition(target.stillMatches && target.send(force:false))
+let force = CommandLine.arguments.dropFirst(2).first == "force"
+precondition(target.stillMatches && target.send(force:force))
 print("Process parsing, live metrics, eligibility, and disposable-process termination passed.")
 SWIFT
 xcrun swiftc "$dir/main.swift" -o "$dir/test"
@@ -35,3 +36,10 @@ code=0
 wait "$victim" || code=$?
 victim=""
 [[ "$code" == "143" ]]
+
+sleep 25 & victim=$!
+"$dir/test" "$victim" force
+code=0
+wait "$victim" || code=$?
+victim=""
+[[ "$code" == "137" ]]

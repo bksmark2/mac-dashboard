@@ -437,15 +437,26 @@ struct DashboardView: View {
     private var navigation: some View {
         let page = model.page ?? .overview
         return Group {
-            if page == .storage { StorageView(model:model) }
-            else if page == .cleanup { CleanupView(model:model) }
-            else if page == .speed { SpeedTestView() }
-            else if page == .processes { ProcessesView() }
-            else { Overview(model:model,telemetry:model.telemetry) }
+            if page == .processes {
+                let edgeInset: CGFloat = 8
+                let outerCornerRadius: CGFloat = 23
+                ProcessesView(panelCornerRadius:outerCornerRadius - edgeInset)
+                    .padding(.horizontal,edgeInset)
+                    .padding(.top,asCard ? 46 : 61)
+                    .padding(.bottom,edgeInset)
+            } else {
+                Group {
+                    if page == .storage { StorageView(model:model) }
+                    else if page == .cleanup { CleanupView(model:model) }
+                    else if page == .speed { SpeedTestView() }
+                    else { Overview(model:model,telemetry:model.telemetry) }
+                }
+                .environment(\.dashboardPageInset,asCard ? 46 : 53)
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
+                .modifier(DashboardPageFrame(asCard:asCard))
+            }
         }
-        .environment(\.dashboardPageInset,asCard ? 46 : 53)
         .frame(maxWidth:.infinity,maxHeight:.infinity)
-        .modifier(DashboardPageFrame(asCard:asCard))
         .background(DashBackdrop())
         // Floating, independent of the content's scroll position.
         .overlay(alignment:.top) {

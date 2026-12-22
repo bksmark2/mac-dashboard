@@ -66,12 +66,12 @@ extension View {
             .overlay { shape.strokeBorder(.primary.opacity(0.075),lineWidth:1).allowsHitTesting(false) }
     }
 
-    func dashboardListCard(_ radius:CGFloat = 20) -> some View {
+    func dashboardListCard(_ radius:CGFloat = 20, castsShadow:Bool = true) -> some View {
         let shape = RoundedRectangle(cornerRadius:radius,style:.continuous)
         return self.clipShape(shape)
             .background {
                 shape.fill(.thinMaterial)
-                    .shadow(color:.black.opacity(0.17),radius:14,x:0,y:8)
+                    .shadow(color:castsShadow ? .black.opacity(0.17) : .clear,radius:14,x:0,y:8)
             }
             .overlay { shape.strokeBorder(.primary.opacity(0.095),lineWidth:1).allowsHitTesting(false) }
     }

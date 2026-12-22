@@ -87,14 +87,12 @@ struct EndableProcess: Equatable {
     private let microseconds: UInt64
 
     static func identify(_ pid: pid_t) -> Self? {
-        let uid = getuid()
-        guard uid != 0, pid > 1, pid != getpid() else { return nil }
+        guard geteuid() != 0, pid > 1, pid != getpid(), Darwin.kill(pid,0) == 0 else { return nil }
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
         guard proc_pidinfo(pid,PROC_PIDTBSDINFO,0,&info,size) == size,
-              info.pbi_uid == uid, info.pbi_ruid == uid, info.pbi_svuid == uid,
-              info.pbi_flags & UInt32(PROC_FLAG_SYSTEM | PROC_FLAG_PSUGID | PROC_FLAG_INEXIT) == 0,
-              info.pbi_ppid != UInt32(getpid()), info.pbi_start_tvsec > 0 else { return nil }
+              info.pbi_flags & UInt32(PROC_FLAG_INEXIT) == 0,
+              info.pbi_start_tvsec > 0 else { return nil }
         return Self(pid:pid,seconds:info.pbi_start_tvsec,microseconds:info.pbi_start_tvusec)
     }
 
@@ -200,19 +198,7 @@ private struct ProcessResourcesView: View {
 }
 
 struct ProcessesView: View {
-    private enum Grouping: String, CaseIterable, Identifiable {
-        case all = "All", apps = "Apps", background = "Background"
-        var id: Self { self }
-        func includes(_ row: ProcessReading) -> Bool {
-            switch self {
-            case .all: true
-            case .apps: row.isApp
-            case .background: !row.isApp
-            }
-        }
-    }
-
-    @Environment(\.dashboardPageInset) private var pageInset
+    let panelCornerRadius: CGFloat
     @AppStorage(DashPreferences.sampleInterval) private var interval = 2
     @StateObject private var state = ProcessState()
     @MainActor private final class ProcessState: ObservableObject {
@@ -274,7 +260,6 @@ struct ProcessesView: View {
             appKeys = next
         }
         @Published var query = ""
-        @Published var grouping = Grouping.all
         @Published var sort = [KeyPathComparator(\ProcessReading.cpu,order:.reverse)]
         @Published var failed = false
         @Published var selected: ProcessReading.ID?
@@ -304,56 +289,65 @@ struct ProcessesView: View {
 
     private struct QuitRequest: Identifiable {
         let target: EndableProcess
-        let app: NSRunningApplication?
-        let date: Date?
         let name: String
-        let force: Bool
+        let owner: String
+        let path: String
         var id: pid_t { target.pid }
-        var verb: String {
-            if app != nil { return force ? "Force Quit" : "Quit App" }
-            return force ? "Force End" : "End Process"
-        }
     }
 
-    private func offer(_ row: ProcessReading, target: EndableProcess, force: Bool) {
-        let app = row.isApp ? NSRunningApplication(processIdentifier:row.pid) : nil
-        guard target.stillMatches, !row.isApp || (app?.launchDate != nil && app?.isTerminated == false) else {
-            state.notice="The selected process is no longer available."
+    private func offer(_ row: ProcessReading, target: EndableProcess) {
+        guard target.stillMatches else {
+            state.notice = "The process exited or can’t be signaled."
             return
         }
-        state.pending=QuitRequest(target:target,app:app,date:app?.launchDate,name:row.name,force:force)
+        state.pending = QuitRequest(target:target,name:row.name,owner:row.owner,path:row.executable)
     }
 
-    private func endAlert(_ request: QuitRequest) -> Alert {
-        Alert(title:Text("\(request.verb): \(request.name)?"),
-              message:Text("PID \(request.id). " + (request.force || request.app == nil
-                           ? "Unsaved work may be lost." : "The app can prompt you to save unsaved work.")),
-              primaryButton:.cancel(),
-              secondaryButton:.destructive(Text(request.verb)) {
-                  guard request.target.stillMatches else {
-                      state.notice="The selected process is no longer available."
-                      return
-                  }
-                  let sent: Bool
-                  if let app=request.app {
-                      guard !app.isTerminated,
-                            let current=NSRunningApplication(processIdentifier:request.id),
-                            current.launchDate == request.date else {
-                          state.notice="The selected app is no longer available."
-                          return
-                      }
-                      sent=request.force ? app.forceTerminate() : app.terminate()
-                  } else {
-                      sent=request.target.send(force:request.force)
-                  }
-                  state.notice=sent ? "Termination requested for \(request.name)." : "macOS did not accept the request."
-              })
+    private func finish(_ request:QuitRequest, force:Bool) {
+        guard request.target.stillMatches else {
+            state.notice = "The process exited or can’t be signaled."
+            return
+        }
+        state.notice = request.target.send(force:force)
+            ? "\(force ? "Force quit" : "Terminate") sent to \(request.name)."
+            : "macOS did not accept the signal for \(request.name)."
+    }
+
+    private func quitPresented(inInspector:Bool) -> Binding<Bool> {
+        Binding(get:{ (state.inspecting != nil) == inInspector && state.pending != nil },
+                set:{ if !$0 && (state.inspecting != nil) == inInspector { state.pending=nil } })
+    }
+
+    @ViewBuilder private func quitActions(_ request:QuitRequest) -> some View {
+        Button("Terminate") { finish(request,force:false) }
+        Button("Force Quit",role:.destructive) { finish(request,force:true) }
+        Button("Cancel",role:.cancel) {}
+    }
+
+    private func quitMessage(_ request:QuitRequest) -> Text {
+        Text("PID \(request.id) · \(request.owner)\n\(request.path)\n\nUnsaved work may be lost.")
+    }
+
+    private func reveal(_ row: ProcessReading) {
+        let path = row.executable
+        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath:path) else {
+            state.notice = "No accessible executable to show in Finder."
+            return
+        }
+        let url = NSRunningApplication(processIdentifier: row.pid)?.bundleURL ?? URL(fileURLWithPath:path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    private func copy(_ row: ProcessReading) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("Process: \(row.name)\nPID: \(row.pid)\nExecutable: \(row.executable)",forType:.string)
+        state.notice = "Copied process details."
     }
 
     private var shown: [ProcessReading] {
         let search=state.query.trimmingCharacters(in:.whitespacesAndNewlines)
         return state.rows.filter {
-            state.grouping.includes($0) && (search.isEmpty || $0.name.localizedStandardContains(search) || String($0.pid).contains(search))
+            search.isEmpty || $0.name.localizedStandardContains(search) || $0.owner.localizedStandardContains(search) || String($0.pid).contains(search)
         }.sorted(using:state.sort)
     }
 
@@ -361,76 +355,101 @@ struct ProcessesView: View {
         let visible = shown
         let row = visible.first { $0.pid == state.selected }
         let target = state.selectedTarget.flatMap { $0.pid == row?.pid && $0.stillMatches ? $0 : nil }
-        return VStack(alignment:.leading,spacing:16) {
-            HStack(alignment:.top) {
-                VStack(alignment:.leading,spacing:5) {
-                    Text("Processes").font(.system(size:36,weight:.semibold))
-                    Text("See what’s using your Mac’s CPU and memory.").foregroundStyle(.secondary)
-                }
-                Spacer()
+        return VStack(spacing:0) {
+            HStack(spacing:10) {
+                Image(systemName:"list.bullet.indent")
+                    .foregroundStyle(.tint)
+                    .accessibilityHidden(true)
+                Text("Processes").font(.title2.weight(.semibold))
                 if state.failed {
                     Label("Update unavailable",systemImage:"exclamationmark.circle")
-                        .foregroundStyle(.secondary).font(.caption.weight(.medium)).padding(.top,8)
+                        .foregroundStyle(.secondary).font(.caption.weight(.medium))
+                } else {
+                    Text(visible.count.formatted())
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal,7).padding(.vertical,3)
+                        .background(.primary.opacity(0.055),in:Capsule())
+                        .accessibilityLabel("\(visible.count) processes")
                 }
-            }
+                Spacer()
+                if let notice=state.notice {
+                    Text(notice).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }.padding(.horizontal,18).padding(.top,13).padding(.bottom,5)
             VStack(spacing:0) {
-                HStack(spacing:16) {
-                    Picker("Show processes",selection:$state.grouping) {
-                        ForEach(Grouping.allCases) { group in Text(group.rawValue).tag(group) }
-                    }.pickerStyle(.segmented).labelsHidden().frame(width:252)
-                    Spacer(minLength:0)
-                    Button {
-                        if let row { showInspector(row,target:target) }
-                    } label: { Label("Inspect",systemImage:"info.circle") }
-                        .disabled(row == nil).help("Inspect the selected process")
-                    Button {
-                        if let row, let target { offer(row,target:target,force:false) }
-                    } label: { Label("End Process",systemImage:"stop.circle") }
-                        .disabled(target == nil).help("Request termination for the selected process")
+                HStack(spacing:12) {
                     HStack(spacing:6) {
                         Image(systemName:"magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                        TextField("Filter by name or PID",text:$state.query).textFieldStyle(.plain)
+                        TextField("Filter by name, user, or PID",text:$state.query).textFieldStyle(.plain)
                         if !state.query.isEmpty {
                             Button { state.query="" } label: { Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary) }
                                 .buttonStyle(.plain).accessibilityLabel("Clear filter")
                         }
                     }
                     .padding(.horizontal,9).padding(.vertical,6).background(.primary.opacity(0.055),in:Capsule())
-                    .frame(maxWidth:250)
-                }.padding(.horizontal,14).padding(.vertical,10).background(.primary.opacity(0.042))
-                Divider().opacity(0.65)
-                NativeProcessTable(rows:visible,icons:state.icons,selected:state.selected,
+                    .frame(minWidth:140,maxWidth:280)
+                    Spacer(minLength:0)
+                    HStack(spacing:6) {
+                        rowAction("Inspect", symbol:"info.circle", key:"I", enabled:row != nil) {
+                            if let row { showInspector(row,target:target) }
+                        }
+                        rowAction("Finder", symbol:"folder", key:"E", enabled:row != nil) {
+                            if let row { reveal(row) }
+                        }
+                        rowAction("Copy", symbol:"doc.on.doc", key:"C", enabled:row != nil) {
+                            if let row { copy(row) }
+                        }
+                        rowAction("End", symbol:"stop.circle", key:"K", enabled:target != nil) {
+                            if let row, let target { offer(row,target:target) }
+                        }
+                    }.fixedSize()
+                }.padding(.horizontal,16).padding(.top,5).padding(.bottom,10)
+                Divider().opacity(0.5)
+                NativeProcessTable(rows:visible,icons:state.icons,selected:state.selected,selectedTarget:target,
                     select:{ id in
                         guard state.selected != id else { return }
                         state.selectedTarget=id.flatMap { EndableProcess.identify($0) }
                         state.selected=id
                     }, changeSort:{ state.sort=$0 },
                     inspect:{ row in showInspector(row,target:EndableProcess.identify(row.pid)) },
-                    end:{ row,target in offer(row,target:target,force:false) })
+                    reveal:reveal, copy:copy,
+                    end:{ row,target in offer(row,target:target) })
                 .overlay {
                     if visible.isEmpty {
                         if state.rows.isEmpty && !state.failed { ProgressView().controlSize(.small).accessibilityLabel("Reading processes") }
                         else { Text(state.failed && state.rows.isEmpty ? "Couldn’t read processes. Retrying…" : "No matching processes.").foregroundStyle(.secondary) }
                     }
                 }
-            }.dashboardListCard()
-            HStack {
-                Text(state.notice ?? "\(visible.count) of \(state.rows.count) processes")
-                Spacer()
-                Text("100% CPU = one core · Memory is resident size")
-                    .help("Resident size includes pages shared by multiple processes, so the rows may not add up to system memory usage.")
-            }.font(.caption).foregroundStyle(.secondary)
+            }
         }
-        .padding(28).padding(.top,pageInset)
+        .dashboardListCard(panelCornerRadius,castsShadow:false)
         .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.topLeading)
         .task(id:interval) { await monitor() }
         .sheet(item:$state.inspecting) { snapshot in
             LiveInspector(state:state,snapshot:snapshot,render:inspector)
         }
         .onChange(of:state.selected) { _,_ in state.notice=nil }
-        .alert(item:Binding(
-            get:{ state.inspecting == nil ? state.pending : nil },
-            set:{ if state.inspecting == nil { state.pending=$0 } }),content:endAlert)
+        .alert("End \(state.pending?.name ?? "process")?",isPresented:quitPresented(inInspector:false),
+            presenting:state.pending,actions:quitActions,message:quitMessage)
+    }
+
+    private func rowAction(_ title:String,symbol:String,key:String,enabled:Bool,action:@escaping ()->Void) -> some View {
+        Button(action:action) {
+            HStack(spacing:5) {
+                Image(systemName:symbol).accessibilityHidden(true)
+                Text(title)
+                Text(key).font(.system(.caption2,design:.monospaced,weight:.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal,4).padding(.vertical,1)
+                    .background(.primary.opacity(0.07),in:RoundedRectangle(cornerRadius:4))
+                    .accessibilityHidden(true)
+            }.font(.callout).padding(.horizontal,2)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(!enabled)
+        .help("\(title) · \(key) with the table focused")
     }
 
     private func inspector(_ row: ProcessReading,target:EndableProcess?,parentName:String?) -> some View {
@@ -462,8 +481,7 @@ struct ProcessesView: View {
             }
             if let target {
                 HStack {
-                    Button(row.isApp ? "Quit App" : "End Process") { offer(row,target:target,force:false) }
-                    Button(row.isApp ? "Force Quit…" : "Force End…",role:.destructive) { offer(row,target:target,force:true) }
+                    Button("End Process…") { offer(row,target:target) }
                 }
             } else {
                 Text("This process can be inspected but can’t be ended here.")
@@ -473,7 +491,8 @@ struct ProcessesView: View {
         }
         .padding(24).frame(width:450,alignment:.leading)
         .onAppear { state.notice=nil }
-        .alert(item:$state.pending,content:endAlert)
+        .alert("End \(state.pending?.name ?? "process")?",isPresented:quitPresented(inInspector:true),
+            presenting:state.pending,actions:quitActions,message:quitMessage)
     }
 
     private func detail(_ name: String,_ value: String) -> some View {
@@ -513,9 +532,12 @@ private struct NativeProcessTable: NSViewRepresentable {
     let rows: [ProcessReading]
     let icons: [pid_t:NSImage]
     let selected: pid_t?
+    let selectedTarget: EndableProcess?
     let select: (pid_t?) -> Void
     let changeSort: ([KeyPathComparator<ProcessReading>]) -> Void
     let inspect: (ProcessReading) -> Void
+    let reveal: (ProcessReading) -> Void
+    let copy: (ProcessReading) -> Void
     let end: (ProcessReading,EndableProcess) -> Void
 
     enum Column: String, CaseIterable {
@@ -545,22 +567,52 @@ private struct NativeProcessTable: NSViewRepresentable {
         }
     }
 
+    enum RowAction: Equatable {
+        case inspect, reveal, copy, end
+        static func key(_ key: String, modifiers: NSEvent.ModifierFlags) -> Self? {
+            guard modifiers.intersection([.command,.option,.control]).isEmpty else { return nil }
+            switch key.lowercased() {
+            case "i", "\r": return .inspect
+            case "e": return .reveal
+            case "c": return .copy
+            case "k": return .end
+            default: return nil
+            }
+        }
+    }
+
+    private final class KeyboardTable: NSTableView {
+        var handle: ((RowAction) -> Bool)?
+        override func keyDown(with event: NSEvent) {
+            if let key = event.charactersIgnoringModifiers,
+               let action = RowAction.key(key,modifiers:event.modifierFlags),
+               handle?(action) == true { return }
+            super.keyDown(with:event)
+        }
+    }
+
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let table = NSTableView()
+        let table = KeyboardTable()
+        table.handle = { [weak coordinator = context.coordinator] action in
+            coordinator?.performSelected(action) ?? false
+        }
         table.style = .plain
         table.setAccessibilityLabel("Processes")
         table.backgroundColor = .clear
-        table.usesAlternatingRowBackgroundColors = true
+        table.usesAlternatingRowBackgroundColors = false
         table.gridStyleMask = []
-        table.rowHeight = 24
+        table.rowHeight = 27
+        table.intercellSpacing = NSSize(width:8,height:0)
+        table.headerView = DashboardHeaderView(frame:NSRect(x:0,y:0,width:0,height:25))
         table.allowsMultipleSelection = false
         table.allowsEmptySelection = true
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         for kind in Column.allCases {
             let item = NSTableColumn(identifier:.init(kind.rawValue))
             let spec = kind.configuration
+            item.headerCell = DashboardColumnHeader(textCell:spec.title)
             item.title = spec.title
             item.minWidth = spec.min
             item.maxWidth = spec.max
@@ -579,6 +631,8 @@ private struct NativeProcessTable: NSViewRepresentable {
         table.menu = menu
         let scroll = NSScrollView()
         scroll.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.scrollerStyle = .overlay
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
@@ -596,7 +650,7 @@ private struct NativeProcessTable: NSViewRepresentable {
         private var loaded = false
         private var syncing = false
         private var menuPID: pid_t?
-        private var menuTarget: EndableProcess?
+
         private weak var table: NSTableView?
         private let number = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(1))
         private let appPlaceholder = NSImage(systemSymbolName:"app.fill",accessibilityDescription:nil)
@@ -636,6 +690,14 @@ private struct NativeProcessTable: NSViewRepresentable {
         }
 
         func numberOfRows(in tableView:NSTableView) -> Int { model.rows.count }
+
+        func tableView(_ tableView:NSTableView,rowViewForRow row:Int) -> NSTableRowView? {
+            let id = NSUserInterfaceItemIdentifier("dashboard.process-row")
+            if let reused=tableView.makeView(withIdentifier:id,owner:nil) as? DashboardProcessRow { return reused }
+            let view = DashboardProcessRow()
+            view.identifier = id
+            return view
+        }
 
         func tableView(_ tableView:NSTableView,viewFor tableColumn:NSTableColumn?,row:Int) -> NSView? {
             guard model.rows.indices.contains(row), let id = tableColumn?.identifier,
@@ -680,29 +742,101 @@ private struct NativeProcessTable: NSViewRepresentable {
             guard let index = table?.clickedRow, model.rows.indices.contains(index) else { return }
             model.inspect(model.rows[index])
         }
+        func performSelected(_ action:RowAction) -> Bool {
+            guard let index = table?.selectedRow, model.rows.indices.contains(index) else { return false }
+            let row = model.rows[index]
+            return perform(action,row:row,endTarget:row.pid == model.selected ? model.selectedTarget : nil)
+        }
+
+        private func perform(_ action:RowAction,row:ProcessReading,endTarget:EndableProcess?) -> Bool {
+            switch action {
+            case .inspect: model.inspect(row)
+            case .reveal: model.reveal(row)
+            case .copy: model.copy(row)
+            case .end:
+                guard let target=endTarget, target.stillMatches else { return false }
+                model.end(row,target)
+            }
+            return true
+        }
+
         func menuNeedsUpdate(_ menu:NSMenu) {
             menu.removeAllItems()
             menuPID = nil
             menuTarget = nil
             guard let index = table?.clickedRow, model.rows.indices.contains(index) else { return }
-            let pid = model.rows[index].pid
-            menuPID = pid
-            let inspect = NSMenuItem(title:"Inspect",action:#selector(inspectFromMenu),keyEquivalent:"")
-            inspect.target = self
-            menu.addItem(inspect)
-            if let target = EndableProcess.identify(pid) {
-                menuTarget = target
-                let end = NSMenuItem(title:"End Process…",action:#selector(endFromMenu),keyEquivalent:"")
-                end.target = self
-                menu.addItem(end)
+            let row = model.rows[index]
+            menuPID = row.pid
+            menuTarget = EndableProcess.identify(row.pid)
+            let entries: [(String,Selector)] = [
+                ("Inspect",#selector(inspectFromMenu)), ("Show in Finder",#selector(revealFromMenu)),
+                ("Copy Details",#selector(copyFromMenu))
+            ] + (menuTarget == nil ? [] : [
+                ("End Process…",#selector(endFromMenu))
+            ])
+            for (title,action) in entries {
+                let item = NSMenuItem(title:title,action:action,keyEquivalent:"")
+                item.target = self
+                menu.addItem(item)
             }
         }
-        @objc private func inspectFromMenu() {
-            if let row = model.rows.first(where:{ $0.pid == menuPID }) { model.inspect(row) }
+        private var menuTarget: EndableProcess?
+        private func performMenu(_ action:RowAction) {
+            guard let row=model.rows.first(where:{ $0.pid == menuPID }) else { return }
+            _ = perform(action,row:row,endTarget:menuTarget)
         }
-        @objc private func endFromMenu() {
-            if let target = menuTarget, target.stillMatches,
-               let row = model.rows.first(where:{ $0.pid == target.pid }) { model.end(row,target) }
+        @objc private func inspectFromMenu() { performMenu(.inspect) }
+        @objc private func revealFromMenu() { performMenu(.reveal) }
+        @objc private func copyFromMenu() { performMenu(.copy) }
+        @objc private func endFromMenu() { performMenu(.end) }
+    }
+
+    private final class DashboardHeaderView: NSTableHeaderView {
+        override func draw(_ dirtyRect:NSRect) {
+            guard let table=tableView else { return }
+            let sort=table.sortDescriptors.first
+            for (index,column) in table.tableColumns.enumerated() {
+                let rect=headerRect(ofColumn:index)
+                guard dirtyRect.intersects(rect) else { continue }
+                column.headerCell.draw(withFrame:rect,in:self)
+                if sort?.key == column.identifier.rawValue,
+                   let ascending=sort?.ascending {
+                    let attributes: [NSAttributedString.Key:Any] = [
+                        .font:NSFont.systemFont(ofSize:10,weight:.semibold),.foregroundColor:NSColor.controlAccentColor
+                    ]
+                    (ascending ? "↑" : "↓").draw(at:NSPoint(x:rect.maxX-15,y:rect.midY-6),withAttributes:attributes)
+                }
+            }
+        }
+    }
+
+    private final class DashboardColumnHeader: NSTableHeaderCell {
+        override func draw(withFrame frame:NSRect,in view:NSView) {
+            let font=NSFont.systemFont(ofSize:11,weight:.semibold)
+            let attributes: [NSAttributedString.Key:Any] = [.font:font,.foregroundColor:NSColor.secondaryLabelColor]
+            let text=stringValue as NSString
+            let height=text.size(withAttributes:attributes).height
+            text.draw(in:NSRect(x:frame.minX+6,y:frame.midY-height/2,width:max(0,frame.width-19),height:height),
+                      withAttributes:attributes)
+            NSColor.separatorColor.withAlphaComponent(0.35).setFill()
+            NSBezierPath(rect:NSRect(x:frame.minX,y:frame.maxY-1,width:frame.width,height:1)).fill()
+        }
+    }
+
+    private final class DashboardProcessRow: NSTableRowView {
+        override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+        override func drawSelection(in dirtyRect:NSRect) {
+            guard isSelected else { return }
+            let opacity:CGFloat = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.32 : (isEmphasized ? 0.21 : 0.12)
+            NSColor.controlAccentColor.withAlphaComponent(opacity).setFill()
+            NSBezierPath(roundedRect:bounds.insetBy(dx:4,dy:1),xRadius:7,yRadius:7).fill()
+        }
+
+        override func drawSeparator(in dirtyRect:NSRect) {
+            guard !isSelected else { return }
+            NSColor.separatorColor.withAlphaComponent(0.19).setFill()
+            NSBezierPath(rect:NSRect(x:8,y:bounds.maxY-0.5,width:max(0,bounds.width-16),height:0.5)).fill()
         }
     }
 

@@ -18,10 +18,11 @@ cat >> "$dir/TableTest.swift" <<'SWIFT'
         """)
         precondition(rows.count == 2)
         var picked: pid_t?
+        var actions: [String] = []
         var sorts: [KeyPathComparator<ProcessReading>] = []
         func model(_ rows:[ProcessReading],_ selected:pid_t?) -> NativeProcessTable {
-            NativeProcessTable(rows:rows,icons:[:],selected:selected,select:{ picked=$0 },
-                changeSort:{ sorts=$0 },inspect:{ _ in },end:{ _,_ in })
+            NativeProcessTable(rows:rows,icons:[:],selected:selected,selectedTarget:nil,select:{ picked=$0 },
+                changeSort:{ sorts=$0 },inspect:{ actions.append("inspect:\($0.pid)") },reveal:{ actions.append("reveal:\($0.pid)") },copy:{ actions.append("copy:\($0.pid)") },end:{ _,_ in })
         }
         let coordinator = model(rows,42).makeCoordinator()
         let table = NSTableView(frame:NSRect(x:0,y:0,width:900,height:500))
@@ -34,6 +35,14 @@ cat >> "$dir/TableTest.swift" <<'SWIFT'
         table.delegate = coordinator
         coordinator.update(model(rows,42),table:table)
         precondition(table.numberOfRows == 2 && table.selectedRow == 0)
+        precondition(coordinator.performSelected(.inspect))
+        precondition(coordinator.performSelected(.reveal))
+        precondition(coordinator.performSelected(.copy))
+        precondition(!coordinator.performSelected(.end))
+        precondition(actions == ["inspect:42","reveal:42","copy:42"])
+        precondition(NativeProcessTable.RowAction.key("\r",modifiers:[]) == .inspect)
+        precondition(NativeProcessTable.RowAction.key("k",modifiers:[]) == .end)
+        precondition(NativeProcessTable.RowAction.key("c",modifiers:[.command]) == nil)
         let first = coordinator.tableView(table,viewFor:columns[0],row:0) as? NSTableCellView
         precondition(first?.textField?.stringValue == "Alpha")
         precondition(first?.imageView?.image != nil)
